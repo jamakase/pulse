@@ -201,7 +201,7 @@ in every analytics system.
 | `PULSE_PORT` | `8080` | HTTP port |
 | `PULSE_DATA_DIR` | `./data` | WAL + Parquet directory (mount a volume) |
 | `PULSE_ALLOWED_ORIGINS` | empty | CSV of exact Origins allowed for browser requests; empty = any request with an Origin header is rejected |
-| `PULSE_COMPACT_INTERVAL_SECS` | `60` | WAL → Parquet compaction period |
+| `PULSE_COMPACT_INTERVAL_SECS` | `60` | WAL → Parquet compaction period. Each run adds a small file per partition; the same loop folds a past day into one file and today's once it has 30, so queries open ~one file per day |
 | `PULSE_TTL_DAYS` | `730` | drop partitions older than N days |
 | `PULSE_PROPERTY_DENYLIST` | `email,phone,name,…` | PII keys stripped from properties/context on ingest |
 

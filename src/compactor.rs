@@ -20,6 +20,11 @@ pub async fn run_loop(config: Arc<Config>, wal: Arc<Wal>, lock: Arc<RwLock<()>>)
             Ok(n) => tracing::info!(sealed_files = n, "compacted WAL into Parquet"),
             Err(e) => tracing::error!(error = %e, "compaction failed"),
         }
+        match merge_partitions(&config.events_dir(), &lock).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(partitions = n, "merged small Parquet files"),
+            Err(e) => tracing::error!(error = %e, "partition merge failed"),
+        }
         if let Err(e) = enforce_ttl(&config.events_dir(), config.ttl_days) {
             tracing::error!(error = %e, "TTL cleanup failed");
         }
@@ -64,6 +69,111 @@ pub async fn compact_once(config: &Config, wal: &Wal, lock: &RwLock<()>) -> anyh
         std::fs::remove_file(path)?;
     }
     Ok(sealed.len())
+}
+
+/// Every compaction adds one small file to each partition it touches — with
+/// steady traffic that is one file a minute, ~1000 a day. A query lists and
+/// opens every file, so tens of thousands of them push even a one-day query
+/// past the timeout. Fold them back: a past day into one file as soon as it
+/// has two, today once it has `TODAY_MAX_FILES` (so roughly every half hour,
+/// not every minute).
+pub const TODAY_MAX_FILES: usize = 30;
+
+/// Merge the small files of every partition that needs it. Returns how many
+/// partitions were rewritten.
+pub async fn merge_partitions(events_dir: &Path, lock: &RwLock<()>) -> anyhow::Result<usize> {
+    if !events_dir.exists() {
+        return Ok(0);
+    }
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let mut merged = 0;
+    for product in std::fs::read_dir(events_dir)?.filter_map(|e| e.ok()) {
+        if !product.path().is_dir() {
+            continue;
+        }
+        for part in std::fs::read_dir(product.path())?.filter_map(|e| e.ok()) {
+            let dir = part.path();
+            let Some(date) = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("date="))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if !dir.is_dir() {
+                continue;
+            }
+            let threshold = if date.as_str() >= today.as_str() {
+                TODAY_MAX_FILES
+            } else {
+                2
+            };
+            if parquet_files(&dir)?.len() < threshold {
+                continue;
+            }
+            // Held for the whole rewrite: erasure rewrites partitions under the
+            // same lock, and queries must not see old and merged files at once.
+            let _guard = lock.write().await;
+            let files = parquet_files(&dir)?;
+            if files.len() >= threshold {
+                merge_partition(events_dir, &dir, &files).await?;
+                merged += 1;
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Rewrite `files` of one partition as a single file sorted by time. The new
+/// file is written outside `events/` (queries scan everything under it), moved
+/// in, and only then are the old files removed: a crash in between leaves
+/// duplicates for one partition rather than losing it.
+async fn merge_partition(
+    events_dir: &Path,
+    dir: &Path,
+    files: &[std::path::PathBuf],
+) -> anyhow::Result<()> {
+    let ctx = SessionContext::new();
+    let schema = query::parquet_file_schema();
+    let paths: Vec<String> = files
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let df = ctx
+        .read_parquet(paths, ParquetReadOptions::default().schema(schema.as_ref()))
+        .await?
+        .sort(vec![col("occurred_at").sort(true, true)])?;
+
+    let tmp_dir = events_dir.with_file_name(".merge");
+    std::fs::create_dir_all(&tmp_dir)?;
+    let name = format!(
+        "merged-{}.parquet",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    );
+    let tmp = tmp_dir.join(&name);
+    df.write_parquet(
+        &tmp.to_string_lossy(),
+        DataFrameWriteOptions::new().with_single_file_output(true),
+        None,
+    )
+    .await?;
+    std::fs::rename(&tmp, dir.join(&name))?;
+    for f in files {
+        match std::fs::remove_file(f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn parquet_files(dir: &Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    Ok(std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("parquet"))
+        .collect())
 }
 
 /// Drop date partitions older than the TTL. Partitions are immutable, so this

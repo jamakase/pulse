@@ -1144,3 +1144,83 @@ async fn oauth_is_off_without_public_url() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(headers[header::WWW_AUTHENTICATE], "Bearer");
 }
+
+#[tokio::test]
+async fn merge_folds_small_files_into_one_per_partition() {
+    let h = harness();
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    // Five compactions of a past day → five files; three of today → three files.
+    for i in 0..5 {
+        let app = pulse::build_router(h.state.clone());
+        let batch = json!([
+            {"product": "demo", "event": "page_view", "user_id": format!("u{i}"),
+             "occurred_at": format!("2026-06-01T10:0{i}:00Z")},
+        ]);
+        app.oneshot(post_events(batch, Some(SERVER_KEY), None))
+            .await
+            .unwrap();
+        compactor::compact_once(&h.state.config, &h.state.wal, &h.lock)
+            .await
+            .unwrap();
+    }
+    for i in 0..3 {
+        let app = pulse::build_router(h.state.clone());
+        let batch = json!([{"product": "demo", "event": "sign_up", "user_id": format!("t{i}")}]);
+        app.oneshot(post_events(batch, Some(SERVER_KEY), None))
+            .await
+            .unwrap();
+        compactor::compact_once(&h.state.config, &h.state.wal, &h.lock)
+            .await
+            .unwrap();
+    }
+    let events = h.state.config.events_dir();
+    let count = |d: &str| {
+        std::fs::read_dir(events.join("product=demo").join(d))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|x| x == "parquet")
+            })
+            .count()
+    };
+    assert_eq!(count("date=2026-06-01"), 5);
+    assert_eq!(count(&format!("date={today}")), 3);
+
+    let n = compactor::merge_partitions(&events, &h.lock).await.unwrap();
+    assert_eq!(
+        n, 1,
+        "only the past day is merged; today is below the threshold"
+    );
+    assert_eq!(count("date=2026-06-01"), 1);
+    assert_eq!(count(&format!("date={today}")), 3);
+    // The temp file lives outside events/ and is gone after the move.
+    assert_eq!(
+        std::fs::read_dir(events.with_file_name(".merge"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    let rows = h
+        .state
+        .engine
+        .query(
+            "SELECT date, count(*) AS n, count(DISTINCT user_id) AS users FROM events GROUP BY date ORDER BY date",
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows[0]["date"], "2026-06-01");
+    assert_eq!(rows[0]["n"], 5);
+    assert_eq!(rows[0]["users"], 5);
+    assert_eq!(rows[1]["n"], 3);
+
+    // Nothing left to merge: a second pass is a no-op.
+    assert_eq!(
+        compactor::merge_partitions(&events, &h.lock).await.unwrap(),
+        0
+    );
+}

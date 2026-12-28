@@ -722,6 +722,10 @@ async fn mcp_serves_the_app_view() {
             "{name}"
         );
     }
+    // Hosts that let a page call read-only tools alone go by the hint.
+    for t in &tools {
+        assert_eq!(t["annotations"]["readOnlyHint"], true, "{}", t["name"]);
+    }
     // Entry point for hosts that hide tools with required args (AgentArea /apps).
     let dash = tools.iter().find(|t| t["name"] == "dashboard").unwrap();
     assert!(

@@ -83,6 +83,7 @@ impl PulseMcp {
 
     #[tool(
         name = "query_events",
+        annotations(read_only_hint = true),
         description = "Run a read-only SQL SELECT (DataFusion dialect) over the `events` table. \
         Use get_schema first to see products, event names and volumes. Times are RFC3339 UTC \
         strings; filter on `date` (YYYY-MM-DD) to prune partitions. properties/context are JSON \
@@ -108,6 +109,7 @@ impl PulseMcp {
 
     #[tool(
         name = "dashboard",
+        annotations(read_only_hint = true),
         description = "One-call product dashboard over the last N days (default 30): totals \
         (events, unique users, sessions, average DAU) with the previous period for deltas, \
         daily events/users, top events and top utm_source. No arguments needed — product \
@@ -134,6 +136,7 @@ impl PulseMcp {
 
     #[tool(
         name = "get_schema",
+        annotations(read_only_hint = true),
         description = "Discover what data exists: the `events` table schema plus a per \
         (product, event) summary with counts and first/last seen timestamps."
     )]
@@ -158,6 +161,7 @@ impl PulseMcp {
 
     #[tool(
         name = "user_timeline",
+        annotations(read_only_hint = true),
         description = "Chronological event timeline for a single user of a product — the \
         'what happened to this user' debugging view. Provide user_id or anonymous_id.",
         meta = ui::tool_meta()
@@ -207,6 +211,7 @@ impl PulseMcp {
 
     #[tool(
         name = "funnel",
+        annotations(read_only_hint = true),
         description = "Ordered conversion funnel computed natively in Rust (ClickHouse \
         windowFunnel semantics): unique users reaching each step in order within the window, \
         counted via identity-aware user_id. steps = 2..10 distinct event names in funnel order; \
